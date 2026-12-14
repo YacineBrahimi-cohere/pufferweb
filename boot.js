@@ -1,5 +1,6 @@
 import createPufferWeb from './dist/pufferweb.js';
 import { WebGPUPufferEngine, PROFILE_KEYS } from './webgpu_engine.js';
+import { FallbackPufferEngine } from './webgl_engine.js';
 import { ProteinSweep, buildPpoSweepSpaces } from './protein.js';
 import {
   StudioStore,
@@ -102,7 +103,8 @@ function usesClipPlayback(entry = getActiveEntry()) {
 function getBackendLabel() {
   const e = getActiveEntry();
   if (e?.kind === 'wasm-worker') return 'wasm-worker-cpu';
-  return useWebGPU ? 'webgpu' : 'wasm-cpu';
+  if (engine?.backendKind) return engine.backendKind;
+  return useWebGPU ? 'webgpu' : 'wasm-simd';
 }
 
 let sweepState = {
@@ -709,7 +711,8 @@ async function gpuTrainLoop() {
       // never starves ImGui compositing or editor keystroke latency; when Studio is closed,
       // run full 2-deep zero-bubble pipelining at maximum SPS.
       const studioOpen = !!(wasm?._pw_studio_is_open && wasm._pw_studio_is_open() !== 0);
-      if (studioOpen) {
+      const isFallback = !!engine?.backendKind;
+      if (studioOpen || isFallback) {
         if (inFlight) {
           const res = await engine.finishEpoch(inFlight, prevFinishTime);
           prevFinishTime = performance.now();
@@ -1107,7 +1110,7 @@ async function selectEnvById(envId, autoTrain = true) {
     'pw_set_active_env_info',
     null,
     ['number', 'number', 'number', 'string', 'string', 'string', 'number', 'number', 'number'],
-    [0, gpuOn ? 1 : 0, entry.envKind, entry.id, entry.name, gpuOn ? (entry.executionLabel || 'WebGPU') : 'WASM CPU', entry.obsDim, entry.actDim, 1],
+    [0, gpuOn ? 1 : 0, entry.envKind, entry.id, entry.name, engine?.backendKind === 'webgl2' ? 'WebGL2 + SIMD' : engine?.backendKind === 'wasm-simd' ? 'WASM SIMD' : (gpuOn ? (entry.executionLabel || 'WebGPU') : 'WASM SIMD'), entry.obsDim, entry.actDim, 1],
   );
   const baseCfg = { ...entry.defaultConfig, useWebGPU: gpuOn, autoTrain };
   if (!gpuOn) {
@@ -2299,7 +2302,7 @@ const sweepController = {
 
     const execBackend = (entry.kind === 'wasm-worker')
       ? 'Wasm Worker'
-      : ((useWebGPU || entry.kind === 'gpu-custom') && engine?.ready ? 'WebGPU' : 'WASM CPU');
+      : (engine?.backendKind === 'webgl2' ? 'WebGL2 + SIMD' : engine?.backendKind === 'wasm-simd' ? 'WASM SIMD' : (engine?.ready ? 'WebGPU' : 'WASM SIMD'));
 
     sweepState = {
       running: true,
@@ -3049,19 +3052,35 @@ async function main() {
     try { return JSON.parse(wasm.UTF8ToString(wasm._pw_studio_get_editor_state())); } catch { return null; }
   };
 
-  engine = new WebGPUPufferEngine(reportError);
+  const reqBackend = (new URLSearchParams(location.search).get('backend') || 'auto').toLowerCase();
   let gpuOk = false;
-  let gpuName = 'Unavailable (using WASM CPU)';
+  let gpuName = 'WASM SIMD 128-bit';
   let featStr = '';
-  try {
-    await engine.initDevice('./shaders');
+
+  if (reqBackend === 'auto' || reqBackend === 'webgpu') {
+    try {
+      const gpuEng = new WebGPUPufferEngine(reportError);
+      await gpuEng.initDevice('./shaders');
+      engine = gpuEng;
+      gpuOk = true;
+      const ai = engine.adapterInfo;
+      gpuName = [ai.vendor, ai.architecture, ai.device, ai.description].filter(Boolean).join(' ') || 'WebGPU Device';
+      featStr = engine.features.join(', ');
+      wasmLog(`WebGPU ready: ${gpuName} (timestamps=${engine.hasTimestamps})`);
+    } catch (err) {
+      wasmLog(`WebGPU unavailable (${err?.message || err}); falling back to WebGL2 / WASM SIMD...`);
+    }
+  }
+
+  if (!gpuOk) {
+    const fbEng = new FallbackPufferEngine(wasm, { onError: reportError, onLog: wasmLog });
+    await fbEng.initDevice('./shaders', { allowWebGL2: reqBackend !== 'wasm' && reqBackend !== 'wasm-simd' });
+    engine = fbEng;
     gpuOk = true;
     const ai = engine.adapterInfo;
-    gpuName = [ai.vendor, ai.architecture, ai.device, ai.description].filter(Boolean).join(' ') || 'WebGPU Device';
+    gpuName = ai.description || ai.device || (engine.backendKind === 'webgl2' ? 'WebGL2 + WASM SIMD' : 'WASM SIMD 128-bit');
     featStr = engine.features.join(', ');
-    wasmLog(`WebGPU ready: ${gpuName} (timestamps=${engine.hasTimestamps})`);
-  } catch (err) {
-    reportError('webgpu-init', err?.message || String(err));
+    wasmLog(`Active backend: ${engine.backendKind} (${engine.tuneSummary || gpuName})`);
   }
 
   syncRegistryToWasm();
