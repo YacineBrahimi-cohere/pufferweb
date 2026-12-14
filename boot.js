@@ -23,6 +23,9 @@ let buildId = 0;
 const IS_DEV_SERVER = /^(localhost|127\.0\.0\.1|.*\.ts\.net)$/i.test(location.hostname);
 let wasm = null;
 let engine = null;
+const backendCache = { webgpu: null, webgl2: null, "wasm-simd": null };
+let webgpuSupported = false;
+let webgl2Supported = false;
 let training = false;
 let trainingRequested = false;
 let trainingDone = false;
@@ -2966,6 +2969,74 @@ window.__pufferweb = {
     } catch (_) {}
   },
 
+  async setBackend(targetId) {
+    const id = (targetId === "wasm" || targetId === "wasm-simd") ? "wasm-simd"
+             : (targetId === "webgl2") ? "webgl2"
+             : "webgpu";
+    if (sweepState.running) return false;
+    await pauseMainLoop();
+    stopLiveGpuViewer();
+    trainingDone = false;
+    trainingRequested = false;
+    if (wasm?._pw_set_training_done) wasm._pw_set_training_done(0);
+    gpuBusy = true;
+    try {
+      let nextEng = backendCache[id];
+      if (!nextEng) {
+        if (id === "webgpu") {
+          const g = new WebGPUPufferEngine(reportError);
+          await g.initDevice("./shaders");
+          nextEng = g;
+          webgpuSupported = true;
+        } else if (id === "webgl2") {
+          const fb = new FallbackPufferEngine(wasm, { onError: reportError, onLog: wasmLog });
+          await fb.initDevice("./shaders", { allowWebGL2: true, forceWebGL2Gemm: true });
+          if (fb.backendKind !== "webgl2") throw new Error("WebGL2 EXT_color_buffer_float unavailable");
+          nextEng = fb;
+          webgl2Supported = true;
+        } else {
+          const fb = new FallbackPufferEngine(wasm, { onError: reportError, onLog: wasmLog });
+          await fb.initDevice("./shaders", { allowWebGL2: false });
+          nextEng = fb;
+        }
+        backendCache[id] = nextEng;
+      } else {
+        if (wasm._pw_set_webgl_gemm_enabled) {
+          wasm._pw_set_webgl_gemm_enabled(id === "webgl2" && nextEng.webglGemmActive ? 1 : 0);
+        }
+      }
+      engine = nextEng;
+      useWebGPU = true;
+      const ai = engine.adapterInfo || {};
+      const gpuName = id === "webgpu"
+        ? ([ai.vendor, ai.architecture, ai.device, ai.description].filter(Boolean).join(" ") || "WebGPU Device")
+        : (ai.description || ai.device || (id === "webgl2" ? "WebGL2 GPU" : "WASM SIMD 128-bit"));
+      const featStr = (engine.features || []).join(", ");
+      wasm.ccall("pw_set_gpu_info", null, ["number", "number", "number", "string", "string"],
+        [1, engine.hasTimestamps ? 1 : 0, buildId, gpuName, featStr]);
+      if (wasm._pw_set_backend_state) {
+        wasm.ccall("pw_set_backend_state", null, ["string", "number", "number"],
+          [id, webgpuSupported ? 1 : 0, webgl2Supported ? 1 : 0]);
+      }
+
+      // Re-register any active edited built-in or custom GPU shaders onto the new backend
+      for (const e of registry.list()) {
+        if (e.customGpuKey && e.wgslBody) {
+          await engine.registerCustomGpuEnv(e.customGpuKey, e.wgslBody, e.spec || { obsDim: e.obsDim, logitsDim: e.actDim, isContinuous: !!e.isContinuous });
+        }
+      }
+      wasmLog(`Switched backend -> ${id} (${engine.tuneSummary || gpuName})`);
+    } catch (err) {
+      reportError("switch-backend", err?.message || String(err));
+      return false;
+    } finally {
+      gpuBusy = false;
+    }
+    await selectEnvById(activeEnvId, false);
+    sendTelemetry();
+    return true;
+  },
+
   runParity,
   runBench,
   getMetrics: () => ({ ...lastMetrics, activeEnvId, trainingDone, backend: getBackendLabel() }),
@@ -3057,25 +3128,43 @@ async function main() {
   let gpuName = 'WASM SIMD 128-bit';
   let featStr = '';
 
+  // Probe WebGL2 float-FBO availability so the topbar dropdown knows which backends are available
+  try {
+    const probeCanvas = document.createElement("canvas");
+    const probeGl = probeCanvas.getContext("webgl2");
+    webgl2Supported = !!(probeGl && probeGl.getExtension("EXT_color_buffer_float"));
+  } catch (_) {
+    webgl2Supported = false;
+  }
+
   if (reqBackend === 'auto' || reqBackend === 'webgpu') {
     try {
       const gpuEng = new WebGPUPufferEngine(reportError);
       await gpuEng.initDevice('./shaders');
       engine = gpuEng;
+      backendCache.webgpu = gpuEng;
+      webgpuSupported = true;
       gpuOk = true;
       const ai = engine.adapterInfo;
       gpuName = [ai.vendor, ai.architecture, ai.device, ai.description].filter(Boolean).join(' ') || 'WebGPU Device';
       featStr = engine.features.join(', ');
       wasmLog(`WebGPU ready: ${gpuName} (timestamps=${engine.hasTimestamps})`);
     } catch (err) {
+      webgpuSupported = false;
       wasmLog(`WebGPU unavailable (${err?.message || err}); falling back to WebGL2 / WASM SIMD...`);
     }
+  } else {
+    webgpuSupported = !!navigator.gpu;
   }
 
   if (!gpuOk) {
+    const allowGL = reqBackend !== 'wasm' && reqBackend !== 'wasm-simd';
+    const forceGL = reqBackend === 'webgl2';
     const fbEng = new FallbackPufferEngine(wasm, { onError: reportError, onLog: wasmLog });
-    await fbEng.initDevice('./shaders', { allowWebGL2: reqBackend !== 'wasm' && reqBackend !== 'wasm-simd' });
+    await fbEng.initDevice('./shaders', { allowWebGL2: allowGL, forceWebGL2Gemm: forceGL });
     engine = fbEng;
+    backendCache[fbEng.backendKind] = fbEng;
+    if (fbEng.backendKind === 'webgl2') webgl2Supported = true;
     gpuOk = true;
     const ai = engine.adapterInfo;
     gpuName = ai.description || ai.device || (engine.backendKind === 'webgl2' ? 'WebGL2 + WASM SIMD' : 'WASM SIMD 128-bit');
@@ -3086,6 +3175,10 @@ async function main() {
   syncRegistryToWasm();
   wasm.ccall('pw_set_gpu_info', null, ['number', 'number', 'number', 'string', 'string'],
     [gpuOk ? 1 : 0, engine.hasTimestamps ? 1 : 0, buildId, gpuName, featStr]);
+  if (wasm._pw_set_backend_state) {
+    wasm.ccall('pw_set_backend_state', null, ['string', 'number', 'number'],
+      [engine.backendKind || 'webgpu', webgpuSupported ? 1 : 0, webgl2Supported ? 1 : 0]);
+  }
 
   await studioController.init();
   // Restore persisted per-env True Score baselines from localStorage

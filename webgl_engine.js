@@ -276,7 +276,7 @@ export class FallbackPufferEngine {
     this.viewEnvsOut = new Uint32Array(16 * 64);
   }
 
-  async initDevice(shaderBase = './shaders', { allowWebGL2 = true } = {}) {
+  async initDevice(shaderBase = './shaders', { allowWebGL2 = true, forceWebGL2Gemm = false } = {}) {
     // 1. Fetch all WGSL shader sources so Studio & gitsigns work identically to WebGPU
     const bust = `?v=${Date.now()}`;
     const fetchWgsl = async (name) => {
@@ -324,7 +324,7 @@ export class FallbackPufferEngine {
           // Quick 5ms micro-benchmark: WebGL2 float-FBO GEMM vs WASM SIMD GEMM
           const simdMs = this.wasm._pw_bench_simd_gemm ? this.wasm._pw_bench_simd_gemm(1024, 192, 64, 2) : 999;
           const glMs = wgl.bench(1024, 192, 64, 2);
-          this.webglGemmActive = Number.isFinite(glMs) && glMs < simdMs * 1.05;
+          this.webglGemmActive = forceWebGL2Gemm || (Number.isFinite(glMs) && glMs < simdMs * 1.05);
           if (this.wasm._pw_set_webgl_gemm_enabled) {
             this.wasm._pw_set_webgl_gemm_enabled(this.webglGemmActive ? 1 : 0);
           }
