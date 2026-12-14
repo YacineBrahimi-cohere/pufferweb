@@ -1,5 +1,6 @@
 import createPufferWeb from './dist/pufferweb.js';
 import { WebGPUPufferEngine, PROFILE_KEYS } from './webgpu_engine.js';
+import { ProteinSweep, buildPpoSweepSpaces } from './protein.js';
 import {
   StudioStore,
   EnvRegistry,
@@ -333,7 +334,7 @@ function syncSweepToWasm() {
       ['number', 'string', 'string', 'number', 'number', 'number', 'number', 'number', 'number', 'number', 'string'],
       [
         tr.index, tr.label, tr.status, tr.epoch, tr.epochsTarget,
-        tr.totalSteps, tr.meanScore, tr.meanPerf, tr.sps, tr.elapsedMs, tr.error || '',
+        tr.totalSteps, (tr.trueScore || tr.meanScore), tr.meanPerf, tr.sps, tr.elapsedMs, tr.error || '',
       ],
     );
   }
@@ -2080,6 +2081,30 @@ function saveSobolBestMap() {
   } catch (_) {}
 }
 
+const PROTEIN_HISTORY_KEY = 'pufferweb_protein_obs_v1';
+function loadProteinHistory(envId) {
+  try {
+    const all = JSON.parse(localStorage.getItem(PROTEIN_HISTORY_KEY) || '{}');
+    return all[envId] || null;
+  } catch (_) {
+    return null;
+  }
+}
+function saveProteinHistory(envId, historyObj) {
+  try {
+    const all = JSON.parse(localStorage.getItem(PROTEIN_HISTORY_KEY) || '{}');
+    if (!historyObj) delete all[envId];
+    else all[envId] = historyObj;
+    localStorage.setItem(PROTEIN_HISTORY_KEY, JSON.stringify(all));
+  } catch (_) {}
+}
+function getProteinTrialScore(entry, tr) {
+  const k = Number.isInteger(entry?.baseEnvKind) ? entry.baseEnvKind : entry?.envKind;
+  if (k === 9 && tr.meanEpLen > 0) return tr.meanEpLen; // Dino true survival ticks
+  if (k === 4 || k === 5) return tr.meanPerf * 100.0;   // Double Pendulum / Docking %
+  return tr.meanScore;
+}
+
 function isBetterSweepResult(cand, cur, target) {
   if (!cur) return true;
   if (cand.solved && !cur.solved) return true;
@@ -2165,10 +2190,12 @@ const sweepController = {
     const targetId = envId || activeEnvId;
     sweepState.envId = targetId;
     const entry = registry.get(targetId);
+    const hist = loadProteinHistory(targetId);
+    const nHist = hist?.succ?.length || 0;
     if (sweepState.trials.length === 0) {
       sweepState.summary = entry
-        ? `Ready to run randomized Sobol sweep on ${entry.name} (${entry.executionLabel}).`
-        : 'Ready. Pick an environment and press Start Sweep.';
+        ? `Protein ready on ${entry.name} (${entry.executionLabel})${nHist > 0 ? ` — ${nHist} saved obs` : ' — 5 Sobol warmup -> Dual-GP Pareto'}.`
+        : 'Ready. Pick an environment and press Start Protein.';
     }
     syncSweepBestToWasm(targetId);
     syncSweepToWasm();
@@ -2178,7 +2205,10 @@ const sweepController = {
     const targetId = envId || sweepState.envId || activeEnvId;
     delete sobolBestByEnv[targetId];
     saveSobolBestMap();
+    saveProteinHistory(targetId, null);
+    sweepState.summary = 'Cleared saved best & Protein GP history for this environment.';
     syncSweepBestToWasm(targetId);
+    syncSweepToWasm();
   },
 
   async applyBest(envId) {
@@ -2223,21 +2253,21 @@ const sweepController = {
     syncSweepToWasm();
   },
 
-  startSobolFromUI(envId, numTrials = 12, maxEpochs = 0) {
+  startProteinFromUI(envId, numTrials = 12, maxEpochs = 0) {
     const targetId = envId || sweepState.envId || activeEnvId;
     const entry = registry.get(targetId);
     if (!entry) return Promise.reject(new Error(`Sweep env not found: ${targetId}`));
     const target = getSweepTarget(entry);
     const nTrials = Math.max(1, Math.min(100, Number(numTrials) || 12));
     const epLimit = (Number(maxEpochs) > 0) ? Math.min(500, Number(maxEpochs) | 0) : target.defaultMaxEpochs;
-    const trials = [];
-    for (let i = 0; i < nTrials; i++) {
-      trials.push(sampleSobolHyperparams(entry, sobolIndex++));
-    }
-    return this.start({ envId: targetId, trials, epochsPerTrial: epLimit, autoResume: false, stopOnSolve: true });
+    return this.start({ envId: targetId, numTrials: nTrials, useProtein: true, epochsPerTrial: epLimit, autoResume: false, stopOnSolve: true });
   },
 
-  async start({ envId, trials, epochsPerTrial = 0, autoResume = false, stopOnSolve = true } = {}) {
+  startSobolFromUI(envId, numTrials = 12, maxEpochs = 0) {
+    return this.startProteinFromUI(envId, numTrials, maxEpochs);
+  },
+
+  async start({ envId, trials = null, numTrials = 12, useProtein = true, epochsPerTrial = 0, autoResume = false, stopOnSolve = true, numRandomSamples = 5 } = {}) {
     if (sweepState.running) {
       throw new Error('Sweep already running');
     }
@@ -2252,9 +2282,20 @@ const sweepController = {
     await pauseMainLoop();
     gpuBusy = true;
 
-    const trialSpecs = (trials && trials.length > 0)
-      ? trials
-      : [sampleSobolHyperparams(entry, sobolIndex++), sampleSobolHyperparams(entry, sobolIndex++)];
+    const adaptiveProtein = useProtein && !(trials && trials.length > 0);
+    const totalTrials = adaptiveProtein
+      ? Math.max(1, Math.min(100, Number(numTrials) || 12))
+      : Math.max(1, trials.length);
+
+    let protein = null;
+    if (adaptiveProtein) {
+      const spaces = buildPpoSweepSpaces(entry.defaultConfig || {});
+      protein = new ProteinSweep(spaces, {
+        numRandomSamples: Math.max(2, Math.min(numRandomSamples, Math.max(2, Math.floor(totalTrials * 0.45)))),
+      });
+      const prevHist = loadProteinHistory(entry.id);
+      if (prevHist) protein.importHistory(prevHist);
+    }
 
     const execBackend = (entry.kind === 'wasm-worker')
       ? 'Wasm Worker'
@@ -2264,36 +2305,11 @@ const sweepController = {
       running: true,
       abort: false,
       envId: entry.id,
-      summary: `Sobol sweep (${execBackend}): 0/${trialSpecs.length} on ${entry.name}...`,
-      trials: trialSpecs.map((spec, idx) => ({
-        index: idx,
-        label: spec.label || formatParamsLine({
-          learningRate: spec.learningRate ?? entry.defaultConfig.learningRate,
-          entCoef: spec.entCoef ?? entry.defaultConfig.entCoef,
-          clipCoef: spec.clipCoef ?? entry.defaultConfig.clipCoef,
-          gaeLambda: spec.gaeLambda ?? entry.defaultConfig.gaeLambda,
-          vfCoef: spec.vfCoef ?? entry.defaultConfig.vfCoef,
-        }),
-        params: {
-          learningRate: spec.learningRate ?? entry.defaultConfig.learningRate,
-          entCoef: spec.entCoef ?? entry.defaultConfig.entCoef,
-          clipCoef: spec.clipCoef ?? entry.defaultConfig.clipCoef,
-          gaeLambda: spec.gaeLambda ?? entry.defaultConfig.gaeLambda,
-          vfCoef: spec.vfCoef ?? entry.defaultConfig.vfCoef,
-          totalAgents: spec.totalAgents,
-        },
-        status: 'pending',
-        solved: false,
-        epoch: 0,
-        epochsTarget: Math.max(1, epTarget),
-        totalSteps: 0,
-        meanScore: 0,
-        meanPerf: 0,
-        sps: 0,
-        elapsedMs: 0,
-        finalLossVf: 0,
-        error: '',
-      })),
+      protein,
+      summary: adaptiveProtein
+        ? `Protein GP (${execBackend}): 0/${totalTrials} on ${entry.name} (${protein.succ.length} prior obs)...`
+        : `Sweep (${execBackend}): 0/${totalTrials} on ${entry.name}...`,
+      trials: [],
       activePool: null,
     };
     syncSweepBestToWasm(entry.id);
@@ -2301,28 +2317,79 @@ const sweepController = {
     sendTelemetry();
 
     try {
-      for (let i = 0; i < sweepState.trials.length; i++) {
-        const tr = sweepState.trials[i];
-        if (sweepState.abort) {
-          tr.status = 'stopped';
-          syncSweepToWasm();
-          continue;
+      for (let i = 0; i < totalTrials; i++) {
+        if (sweepState.abort) break;
+
+        let spec, sug = null;
+        if (adaptiveProtein) {
+          sug = protein.suggest();
+          const tag = sug.isRandom ? '[Sobol]' : '[Protein]';
+          spec = {
+            ...sug.params,
+            label: `${tag} ${formatParamsLine(sug.params)}`,
+          };
+        } else {
+          spec = trials[i];
         }
-        tr.status = 'running';
-        sweepState.summary = `Sobol ${i + 1}/${sweepState.trials.length} (${execBackend}) on ${entry.name}: ${tr.label}`;
+
+        const tr = {
+          index: i,
+          isProtein: !!(sug && !sug.isRandom),
+          predScore: sug ? sug.predictedScore : NaN,
+          predCost: sug ? sug.predictedCost : NaN,
+          label: spec.label || formatParamsLine({
+            learningRate: spec.learningRate ?? entry.defaultConfig.learningRate,
+            entCoef: spec.entCoef ?? entry.defaultConfig.entCoef,
+            clipCoef: spec.clipCoef ?? entry.defaultConfig.clipCoef,
+            gaeLambda: spec.gaeLambda ?? entry.defaultConfig.gaeLambda,
+            vfCoef: spec.vfCoef ?? entry.defaultConfig.vfCoef,
+          }),
+          params: {
+            learningRate: spec.learningRate ?? entry.defaultConfig.learningRate,
+            entCoef: spec.entCoef ?? entry.defaultConfig.entCoef,
+            clipCoef: spec.clipCoef ?? entry.defaultConfig.clipCoef,
+            gaeLambda: spec.gaeLambda ?? entry.defaultConfig.gaeLambda,
+            vfCoef: spec.vfCoef ?? entry.defaultConfig.vfCoef,
+            totalAgents: spec.totalAgents,
+          },
+          status: 'running',
+          solved: false,
+          earlyStopped: false,
+          epoch: 0,
+          epochsTarget: Math.max(1, epTarget),
+          totalSteps: 0,
+          meanScore: 0,
+          meanPerf: 0,
+          meanEpLen: 0,
+          trueScore: 0,
+          sps: 0,
+          elapsedMs: 0,
+          finalLossVf: 0,
+          error: '',
+        };
+        sweepState.trials.push(tr);
+
+        const modeStr = sug
+          ? (sug.isRandom
+              ? `Protein Sobol warmup ${i + 1}/${totalTrials}`
+              : `Protein GP ${i + 1}/${totalTrials} (obs=${sug.nGpObs} pareto=${sug.nPareto} pred=${sug.predictedScore.toFixed(1)}@${sug.predictedCost.toFixed(1)}s)`)
+          : `Trial ${i + 1}/${totalTrials}`;
+        sweepState.summary = `${modeStr} [${execBackend}] — ${entry.name}`;
         syncSweepToWasm();
 
         const tStart = performance.now();
         try {
           if (entry.kind === 'wasm-worker') {
-            await this._runCustomTrial(entry, tr, tStart, target, stopOnSolve);
+            await this._runCustomTrial(entry, tr, tStart, target, stopOnSolve, protein);
           } else {
-            await this._runBuiltinTrial(entry, tr, tStart, target, stopOnSolve);
+            await this._runBuiltinTrial(entry, tr, tStart, target, stopOnSolve, protein);
           }
           if (sweepState.abort) {
             tr.status = tr.solved ? 'SOLVED' : 'stopped';
+          } else if (tr.earlyStopped) {
+            tr.status = 'pruned';
           } else {
-            tr.status = tr.solved ? 'SOLVED' : 'limit';
+            tr.status = tr.solved ? 'SOLVED' : 'done';
           }
         } catch (err) {
           if (sweepState.abort) {
@@ -2334,6 +2401,14 @@ const sweepController = {
         }
         tr.elapsedMs = Math.max(0.1, performance.now() - tStart);
         tr.sps = tr.totalSteps / (tr.elapsedMs * 1e-3);
+        tr.trueScore = getProteinTrialScore(entry, tr);
+
+        // Observe trial outcome in Protein GP + persist to localStorage
+        if (protein && sug && tr.epoch > 0) {
+          const isFailure = (tr.status === 'error') || !Number.isFinite(tr.trueScore);
+          protein.observe(sug.normParams, tr.trueScore, tr.elapsedMs * 1e-3, isFailure);
+          saveProteinHistory(entry.id, protein.exportHistory());
+        }
 
         if (tr.epoch > 0 && tr.status !== 'error') {
           const cand = {
@@ -2341,7 +2416,7 @@ const sweepController = {
             elapsedMs: tr.elapsedMs,
             totalSteps: tr.totalSteps,
             epoch: tr.epoch,
-            meanScore: tr.meanScore,
+            meanScore: tr.trueScore,
             meanPerf: tr.meanPerf,
             sps: tr.sps,
             params: {
@@ -2365,15 +2440,17 @@ const sweepController = {
 
       const solvedCount = sweepState.trials.filter((t) => t.solved).length;
       const doneCount = sweepState.trials.filter((t) => t.status !== 'pending' && t.status !== 'stopped' && t.status !== 'error').length;
+      const paretoN = protein ? protein.getParetoIndices().length : 0;
+      const totalObs = protein ? protein.succ.length : doneCount;
       const best = sobolBestByEnv[entry.id];
       if (sweepState.abort) {
-        sweepState.summary = `Stopped after ${doneCount}/${sweepState.trials.length} trial(s) (${solvedCount} solved).`;
+        sweepState.summary = `Stopped after ${doneCount}/${totalTrials} trial(s) (obs=${totalObs}, pareto=${paretoN}).`;
       } else if (best?.solved) {
-        sweepState.summary = `Done: ${solvedCount}/${sweepState.trials.length} solved | Personal best: ${(best.elapsedMs * 1e-3).toFixed(2)}s (${formatStepsShort(best.totalSteps)} steps)`;
+        sweepState.summary = `Protein done: ${solvedCount}/${totalTrials} solved | Pareto=${paretoN} (obs=${totalObs}) | Best: ${(best.elapsedMs * 1e-3).toFixed(2)}s`;
       } else if (best) {
-        sweepState.summary = `Done (${doneCount}/${sweepState.trials.length}) | Best score: ${best.meanScore.toFixed(1)} (${Math.round(best.meanPerf * 100)}%)`;
+        sweepState.summary = `Protein done (${doneCount}/${totalTrials}) | Pareto=${paretoN} (obs=${totalObs}) | Best True Score: ${best.meanScore.toFixed(1)}`;
       } else {
-        sweepState.summary = `Finished (${doneCount}/${sweepState.trials.length} completed).`;
+        sweepState.summary = `Finished (${doneCount}/${totalTrials} completed).`;
       }
     } finally {
       if (sweepState.activePool) {
@@ -2405,7 +2482,7 @@ const sweepController = {
     return this.getState();
   },
 
-  async _runCustomTrial(entry, tr, tStart, target, stopOnSolve) {
+  async _runCustomTrial(entry, tr, tStart, target, stopOnSolve, protein = null) {
     const cfg = parseProjectConfig({ ...entry.defaultConfig, ...tr.params }, entry.name);
     const pool = new SandboxedEnvPool('./env_worker.js', 1500);
     sweepState.activePool = pool;
@@ -2468,7 +2545,7 @@ const sweepController = {
     }
   },
 
-  async _runBuiltinTrial(entry, tr, tStart, target, stopOnSolve) {
+  async _runBuiltinTrial(entry, tr, tStart, target, stopOnSolve, protein = null) {
     const base = { ...entry.defaultConfig, ...tr.params };
     const useGpu = (useWebGPU || entry.kind === 'gpu-custom') && !!engine?.ready;
     if (entry.kind === 'gpu-custom' && !engine?.ready) {
@@ -2511,6 +2588,8 @@ const sweepController = {
         if (epCount > 0) {
           tr.meanScore = res.stats[0] / epCount;
           tr.meanPerf = res.stats[1] / epCount;
+          tr.meanEpLen = res.stats[2] / epCount;
+          tr.trueScore = getProteinTrialScore(entry, tr);
         }
         const cnt = Math.max(1, res.losses[8]);
         tr.finalLossVf = res.losses[1] / cnt;
@@ -2520,6 +2599,11 @@ const sweepController = {
           tr.solved = true;
           syncSweepToWasm();
           if (stopOnSolve) break;
+        }
+        if (protein && epCount > 0 && ep >= 4 && protein.shouldStop(tr.trueScore, tr.elapsedMs * 1e-3)) {
+          tr.earlyStopped = true;
+          syncSweepToWasm();
+          break;
         }
         const now = performance.now();
         if (now - lastYield >= 32 || ep === tr.epochsTarget - 1) {
@@ -2548,6 +2632,8 @@ const sweepController = {
         if (epCount > 0) {
           tr.meanScore = stats[0] / epCount;
           tr.meanPerf = stats[1] / epCount;
+          tr.meanEpLen = stats[2] / epCount;
+          tr.trueScore = getProteinTrialScore(entry, tr);
         }
         tr.finalLossVf = losses[1];
         tr.elapsedMs = Math.max(0.1, performance.now() - tStart);
